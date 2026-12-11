@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# @zunder.name   Plugin Helper
+# @zunder.prefix help
+# @zunder.glyph  
+# @zunder.help help [plugin] [words] — list the plugins and their commands
+# Plugin Helper: lists every plugin and its commands from the "@zunder.help" header lines; never runs a plugin.
+import json, os, re, sys, tempfile, textwrap
+
+DIR = os.path.dirname(os.path.abspath(__file__))
+WRAP = 44
+ARG = re.compile(r"\[[^\]]*\]|<[^>]*>|[^\s\[<]+")
+KIND = {"[": "optional", "<": "required"}
+HEADER_BYTES = 8192
+SEP = "—"
+PLACEHOLDER = "<[|("
+BUILTIN = [{"name": "Emoji", "prefix": "emoji", "cmds": [("emoji [name]", "built into zunder, also :name or 3+ letters in any search; Enter copies")]}]
+DEFAULT_GLYPH = "\uf12e"
+GLYPH = {
+    "bt": "\uf293", "cs": "\uf11c", "dns": "\uf1c0", "emoji": "\uf118", "ff": "\uf15b", "kill": "\uf1e2", "mail": "\uf0e0",
+    "nc": "\uf186", "net": "\uf1eb", "nv": "\uf121", "obs": "\uf249", "pass": "\uf084", "pw": "\uf011",
+    "screenshot": "\uf030", "sp": "\uf1bc", "speedtest": "\uf0e4", "ssh": "\uf233", "vpn": "\uf132", "zen": "\uf0ac",
+}
+
+
+def glyph(p):
+    return p.get("glyph") or GLYPH.get(p["prefix"], DEFAULT_GLYPH)
+
+
+def fill_text(usage):
+    words = []
+    for w in usage.split():
+        if any(c in w for c in PLACEHOLDER):
+            break
+        words.append(w)
+    return " ".join(words) + " "
+
+
+def arg_lines(usage):
+    rest = " ".join(usage.split()[len(fill_text(usage).split()):])
+    rows = []
+    for a in ARG.findall(rest):
+        if a[0] in KIND:
+            rows.append((KIND[a[0]], a))
+        elif "|" in a:
+            rows.append(("one of", ", ".join(a.split("|"))))
+        elif a.strip("()"):
+            rows.append(("as typed", a.strip("()")))
+    return [textwrap.fill(v, WRAP + 2, initial_indent=f"  {k:<8}  ", subsequent_indent=" " * 12, break_long_words=False) for k, v in rows] or ["  none"]
+
+
+def preview_text(usage, desc):
+    body = textwrap.fill(desc[:1].upper() + desc[1:], WRAP) if desc else "(no description in the plugin header)"
+    return "\n\n".join([textwrap.fill(usage, WRAP, break_long_words=False), body, "\n".join(["Arguments"] + arg_lines(usage))])
+
+
+def parse(lines, stem):
+    p = {"name": stem, "prefix": stem, "cmds": []}
+    for line in lines:
+        body = line.lstrip("#").strip()
+        parts = body[len("@zunder."):].split(None, 1) if body.startswith("@zunder.") else []
+        if len(parts) < 2:
+            continue
+        key, value = parts[0], parts[1].strip()
+        if key in ("name", "prefix"):
+            p[key] = value
+        elif key == "glyph" and len(value) == 1:
+            p[key] = value
+        elif key == "help":
+            usage, _, desc = value.partition(SEP)
+            if usage.strip():
+                p["cmds"].append((usage.strip(), desc.strip()))
+    return p
+
+
+def head_lines(path):
+    with open(path, "rb") as f:
+        raw = f.read(HEADER_BYTES)
+    text = raw.decode("utf-8", "replace")
+    if len(raw) == HEADER_BYTES:
+        text = text.rsplit("\n", 1)[0]
+    lines = [l for l in text.splitlines() if not l.startswith("#!")]
+    end = next((i for i, l in enumerate(lines) if not l.startswith("#")), len(lines))
+    return lines[:end], any("@zunder.help " in l for l in lines[end:])
+
+
+def plugins(directory):
+    found = []
+    for e in os.scandir(directory):
+        try:
+            if not e.is_file() or not os.access(e.path, os.X_OK):
+                continue
+        except OSError:
+            continue
+        stem = os.path.splitext(e.name)[0]
+        try:
+            header, stray = head_lines(e.path)
+            p = parse(header, stem)
+            if stray and not p["cmds"]:
+                p["note"] = "@zunder.help lines after code are ignored: move them to the top"
+            found.append(p)
+        except OSError as err:
+            found.append({"name": stem, "prefix": stem, "cmds": [], "note": f"unreadable: {err.strerror or err}"})
+    return found
+
+
+def listing(directory):
+    return sorted(plugins(directory) + BUILTIN, key=lambda p: p["name"].casefold())
+
+
+def plugin_row(p):
+    return {"title": p["name"], "subtitle": p.get("note") or "", "glyph": glyph(p), "hint": p["prefix"], "action": {"fill": f"help {p['prefix']} "},
+            "actions": [{"title": f"Open {p['name']}", "fill": f"{p['prefix']} "}]}
+
+
+def command_rows(p, panel=False):
+    if not p["cmds"]:
+        return [{"title": f"Open {p['name']}", "subtitle": p.get("note") or "no command list", "glyph": glyph(p), "hint": p["prefix"], "action": {"fill": f"{p['prefix']} "}}]
+    return [{"title": u, "subtitle": "" if panel else d, "glyph": glyph(p), "hint": "", "action": {"fill": fill_text(u)}, **({"preview": preview_text(u, d)} if panel else {})} for u, d in p["cmds"]]
+
+
+def matching(items, words):
+    low = [w.lower() for w in words]
+    hit = [r for r in items if all(w in f"{r['title']} {r['subtitle']} {r['hint']} {r.get('preview', '')}".lower() for w in low)]
+    return hit or [{"title": "No plugin or command matches", "subtitle": "type help to list the plugins", "action": {"fill": "help "}}]
+
+
+def rows(plist, query):
+    words = query.split()
+    if not words:
+        return [plugin_row(p) for p in plist]
+    same = [p for p in plist if p["prefix"] == words[0]]
+    if same:
+        return matching([r for p in same for r in command_rows(p, True)], words[1:])
+    return matching([r for p in plist for r in [plugin_row(p)] + (command_rows(p) if p["cmds"] else [])], words)
+
+
+def selftest():
+    assert fill_text("sp search <q>") == "sp search "
+    assert fill_text("net wifi on|off|scan|forget [name]") == "net wifi "
+    assert fill_text("tr [src>]dst: <text>") == "tr "
+    assert fill_text("pw") == "pw "
+    assert fill_text("calc limit|diff(...)") == "calc "
+    assert fill_text("tr es>fr: <text>") == "tr es>fr: "
+    assert preview_text("pw", "") == "pw\n\n(no description in the plugin header)\n\nArguments\n  none"
+    assert preview_text("net wifi scan [filter]", "x") == "net wifi scan [filter]\n\nX\n\nArguments\n  optional  [filter]"
+    assert preview_text("tr [src>]dst: <text>", "t") == "tr [src>]dst: <text>\n\nT\n\nArguments\n  optional  [src>]\n  as typed  dst:\n  required  <text>"
+    assert preview_text("net wifi on|off|scan", "t").endswith("Arguments\n  one of    on, off, scan")
+    assert preview_text("net on/off", "t").endswith("Arguments\n  none")
+    assert preview_text("calc solve(<equation>)", "t").endswith("Arguments\n  as typed  solve\n  required  <equation>")
+    assert preview_text("m", "t").count("\n") == 5
+    assert preview_text("a", "lower case")[3:].startswith("Lower case")
+    long = preview_text("mail recent|important|accounts|search|new|otp|readall", "x " * 60)
+    assert max(len(l) for l in long.splitlines()) <= 48 and "\n            search" in long, long
+    assert preview_text("a", "word " * 20).split("\n\n")[1].count("\n") == 2
+    p = parse(["# @zunder.name   Foo Bar", "# @zunder.prefix fb", "# @zunder.help fb go <x> — does it",
+               "# @zunder.help fb bare", "# @zunder.help  ", "# unrelated", "# see @zunder.help lines below",
+               "# @zunder.help — only a separator", "# @zunder.help fb tail —"], "foo")
+    assert (p["name"], p["prefix"]) == ("Foo Bar", "fb")
+    assert p["cmds"] == [("fb go <x>", "does it"), ("fb bare", ""), ("fb tail", "")]
+    assert parse([], "stem") == {"name": "stem", "prefix": "stem", "cmds": []}
+    assert parse(["# @zunder.glyph  \uf1ec"], "x")["glyph"] == "\uf1ec" and "glyph" not in parse(["# @zunder.glyph  ab"], "x")
+    assert glyph({"prefix": "net"}) == GLYPH["net"] and glyph({"prefix": "zz", "glyph": "\uf1ec"}) == "\uf1ec" and glyph({"prefix": "zz"}) == DEFAULT_GLYPH
+
+    with tempfile.TemporaryDirectory() as d:
+        def make(name, text, mode=0o755):
+            path = os.path.join(d, name)
+            open(path, "w").write(text)
+            os.chmod(path, mode)
+
+        make("alpha", "#!/bin/sh\n# @zunder.name   Alpha\n# @zunder.prefix al\n# @zunder.help al one <q> — first\n# @zunder.help al two — second\necho hi\n# @zunder.help al late — after code\n")
+        make("beta", "#!/bin/sh\n# @zunder.name   Beta\necho hi\n")
+        make("notes.txt", "# @zunder.name Notes\n", 0o644)
+        os.mkdir(os.path.join(d, "dir"))
+        found = plugins(d)
+        assert sorted(x["name"] for x in found) == ["Alpha", "Beta"], found
+        assert [x["name"] for x in listing(d)] == ["Alpha", "Beta", "Emoji"]
+        found = listing(d)[:2]
+        assert [x["cmds"] for x in found] == [[("al one <q>", "first"), ("al two", "second")], []]
+        assert [(r["title"], r["hint"], r["action"]) for r in rows(listing(d), "emoji")] == [("emoji [name]", "", {"fill": "emoji "})]
+
+        top = rows(found, "")
+        assert [r["title"] for r in top] == ["Alpha", "Beta"]
+        assert top[0]["subtitle"] == "" and top[0]["hint"] == "al"
+        assert top[0]["glyph"] == DEFAULT_GLYPH and top[1]["glyph"] == DEFAULT_GLYPH
+        assert top[0]["action"] == {"fill": "help al "}
+        assert top[0]["actions"] == [{"title": "Open Alpha", "fill": "al "}]
+        assert top[1]["subtitle"] == ""
+
+        drill = rows(found, "al")
+        assert [(r["title"], r["action"]) for r in drill] == [("al one <q>", {"fill": "al one "}), ("al two", {"fill": "al two "})]
+        assert [r["preview"] for r in drill] == ["al one <q>\n\nFirst\n\nArguments\n  required  <q>", "al two\n\nSecond\n\nArguments\n  none"]
+        assert all("preview" not in r for r in rows(found, "first")), "mixed search stays single-panel"
+        assert all(r["subtitle"] == "" for r in drill), "drill rows are the command only"
+        assert [r["title"] for r in rows(found, "al second")] == ["al two"], "drill search still reads the description"
+        assert [r["title"] for r in rows(found, "al two")] == ["al two"]
+        assert [r["title"] for r in rows(found, "al nope")] == ["No plugin or command matches"]
+        assert [(r["title"], r["action"]) for r in rows(found, "beta")] == [("Open Beta", {"fill": "beta "})]
+        assert [r["title"] for r in rows(found, "2 comm")] == ["No plugin or command matches"]
+        assert {r["glyph"] for r in drill} == {DEFAULT_GLYPH} and all(r["hint"] == "" for r in drill)
+        assert "glyph" not in rows(found, "zzz")[0]
+
+        assert [r["title"] for r in rows(found, "SECOND")] == ["al two"]
+        assert [r["title"] for r in rows(found, "first one")] == ["al one <q>"]
+        assert rows(found, "zzz")[0]["title"] == "No plugin or command matches"
+
+        if os.geteuid() != 0:
+            make("gamma", "# @zunder.name Gamma\n", 0o111)
+            gamma = [r for r in rows(plugins(d), "") if r["title"] == "gamma"]
+            assert len(gamma) == 1 and gamma[0]["subtitle"].startswith("unreadable"), gamma
+
+    with tempfile.TemporaryDirectory() as d:
+        def make(name, text):
+            path = os.path.join(d, name)
+            open(path, "w").write(text)
+            os.chmod(path, 0o755)
+
+        make("one", "# @zunder.name One\n# @zunder.prefix dup\n# @zunder.help dup a — from one\n")
+        make("two", "# @zunder.name Two\n# @zunder.prefix dup\n# @zunder.help dup b — from two\n")
+        make(".dot", "# @zunder.name Dot\n# @zunder.prefix dot\n# @zunder.help dot x — hidden file\n")
+        make("late", "# @zunder.name Late\necho hi\n# @zunder.help late x — after code\n")
+        make("Zed", "# @zunder.name zed\n# @zunder.help zed x\n")
+        os.symlink("loop2", os.path.join(d, "loop"))
+        os.symlink("loop", os.path.join(d, "loop2"))
+        edge = listing(d)
+        assert [x["name"] for x in edge] == ["Dot", "Emoji", "Late", "One", "Two", "zed"], edge
+        assert [r["title"] for r in rows(edge, "dup")] == ["dup a", "dup b"]
+        assert [r["title"] for r in rows(edge, "dot")] == ["dot x"]
+        late = [r for r in rows(edge, "") if r["title"] == "Late"][0]
+        assert "after code" in late["subtitle"] and "after code" in rows(edge, "late")[0]["subtitle"], late
+
+    wide = [(x["prefix"], u) for x in listing(DIR) for u, d in x["cmds"] if max(len(l) for l in preview_text(u, d).splitlines()) > 48]
+    assert not wide, f"preview lines wider than 48: {wide}"
+    bare = [x["prefix"] for x in plugins(DIR) if not x["cmds"]]
+    assert not bare, f"plugins without @zunder.help lines: {bare}"
+    print("help selftest ok")
+
+
+def main(argv):
+    if argv[1:] == ["--selftest"] and sys.stdout.isatty():
+        return selftest()
+    for r in rows(listing(DIR), " ".join(argv[1:])):
+        print(json.dumps(r))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
